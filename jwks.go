@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -21,6 +22,21 @@ import (
 	"sync"
 	"time"
 )
+
+// ErrKeySetCoolingDown is MinRefresh declining a fetch: the copy in memory does
+// not settle the key id asked for, and the issuer may not be asked again yet.
+// Nothing has been learned about the token, so it is not a bad signature.
+// RetryAfter reads the time left on the interval off the error.
+var ErrKeySetCoolingDown = errors.New("the key set was fetched too recently to be fetched again")
+
+// RetryAfter is the wait a failure carries, or zero if it names none.
+func RetryAfter(err error) time.Duration {
+	var waiter retryWaiter
+	if errors.As(err, &waiter) {
+		return waiter.RetryAfter()
+	}
+	return 0
+}
 
 // KeySource hands back the public key a token's key id names. It is the seam
 // between keys a server was configured with and keys it has to go and fetch.
@@ -66,6 +82,12 @@ type JWKS struct {
 	// damage. The cost is that recovery is not immediate — the last good set
 	// keeps answering until the interval lapses, and a cache that never held one
 	// answers ErrUnavailable until then.
+	//
+	// A key id that was fetched for and not found does not ask again: it is
+	// refused from memory until the next successful fetch, so repeating it does
+	// not spend the interval a real rotation needs. The cost is that a key id
+	// presented before the issuer published it also waits for that next fetch,
+	// which Start is what bounds.
 	//
 	// It does not bound a refresh the server makes on a schedule of its own:
 	// Refresh fetches whatever the interval would have said, because a schedule
@@ -113,6 +135,7 @@ type JWKS struct {
 	mu        sync.Mutex
 	keys      map[string]crypto.PublicKey
 	skipped   map[string]string
+	absent    map[string]time.Time
 	fetched   time.Time
 	attempted time.Time
 }
@@ -136,13 +159,14 @@ type KeySetRefresh struct {
 const maxKeySetBytes = 1 << 20
 
 // Key returns the public key published under kid, fetching the set if the copy
-// in memory does not name that key id, or if it was fetched longer than
+// in memory does not settle that key id, or if it was fetched longer than
 // MaxStale allows it to answer for without being confirmed.
 //
 // A fetch that fails with no copy of the set in memory is ErrUnavailable rather
 // than an unknown key: the issuer was never reached, so nothing has been
 // learned about the token that named this key id. A copy that was fetched
-// longer than MaxStale ago answers the same way, for the same reason.
+// longer than MaxStale ago answers the same way, for the same reason. A fetch
+// MinRefresh declined to make is ErrKeySetCoolingDown.
 func (j *JWKS) Key(ctx context.Context, kid string) (crypto.PublicKey, error) {
 	if err := j.checkURL(); err != nil {
 		return nil, err
@@ -259,12 +283,16 @@ func (j *JWKS) key(ctx context.Context, kid string) (crypto.PublicKey, *KeySetRe
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
-	// A key id the copy in memory holds is answered from it, however long ago
+	// A key id the copy in memory settles is answered from it, however long ago
 	// that copy was fetched: asking the issuer again on a schedule is the
 	// server's own business, and MaxStale is the only age read here.
-	cached, known := j.keys[kid]
-	if known && !j.beyondMaxStale() {
-		return cached, nil, nil
+	if !j.beyondMaxStale() {
+		if key, ok := j.keys[kid]; ok {
+			return key, nil, nil
+		}
+		if err := j.refusal(kid); err != nil {
+			return nil, nil, err
+		}
 	}
 	fetch, err := j.refresh(ctx, kid, arrivingToken)
 	if err != nil {
@@ -278,22 +306,39 @@ func (j *JWKS) key(ctx context.Context, kid string) (crypto.PublicKey, *KeySetRe
 			return nil, fetch, fmt.Errorf("%w: the key set from %s was last fetched %s ago, past the %s it may answer for without being confirmed: %w",
 				ErrUnavailable, j.URL, j.now().Sub(j.fetched).Round(time.Second), j.MaxStale, err)
 		}
-		// A set is held and does not name this kid, which is a verdict rather
-		// than an outage, whatever the failed refresh was about.
-		return nil, fetch, fmt.Errorf("no key for kid %q: %v", kid, err)
+		// A set is held and does not name this kid. Wrapped rather than
+		// flattened, so a caller can tell a fetch the interval declined, which
+		// is ErrKeySetCoolingDown, from one that went out and failed.
+		return nil, fetch, fmt.Errorf("no key for kid %q: %w", kid, err)
 	}
 	if key, ok := j.keys[kid]; ok {
 		return key, fetch, nil
 	}
-	if reason, ok := j.skipped[kid]; ok {
-		return nil, fetch, fmt.Errorf("the key set lists kid %q but it cannot be used: %s", kid, reason)
-	}
-	return nil, fetch, fmt.Errorf("no key for kid %q in the key set at %s", kid, j.URL)
+	j.absent[kid] = j.fetched
+	return nil, fetch, j.refusal(kid)
 }
 
-// tooSoon is the refusal MinRefresh makes. It carries what is left of the
-// interval, so a 503 built on top of it can name the wait this cache is
-// actually holding rather than a fixed guess.
+// refusal is the verdict the copy in memory already holds against kid: the set
+// lists it with a key that cannot be used, or a fetch made for it came back
+// without it. It is nil for a key id the copy says nothing about.
+//
+// Only a key id that had a fetch of its own is recorded as absent. One the
+// interval declined to fetch for may be a rotation, and has to be able to ask
+// once the interval lapses. Every successful fetch starts the record over, so
+// it does not grow with the key ids callers invent.
+func (j *JWKS) refusal(kid string) error {
+	if reason, ok := j.skipped[kid]; ok {
+		return fmt.Errorf("the key set lists kid %q but it cannot be used: %s", kid, reason)
+	}
+	if at, ok := j.absent[kid]; ok {
+		return fmt.Errorf("no key for kid %q in the key set at %s, fetched at %s", kid, j.URL, at.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// tooSoon is the refusal MinRefresh makes, and reads as ErrKeySetCoolingDown.
+// It carries what is left of the interval, so a 503 built on top of it can name
+// the wait this cache is actually holding rather than a fixed guess.
 type tooSoon struct {
 	since    time.Duration
 	interval time.Duration
@@ -303,6 +348,8 @@ func (t tooSoon) Error() string {
 	return fmt.Sprintf("the key set was fetched %s ago and is not fetched again more than once every %s",
 		t.since.Round(time.Second), t.interval)
 }
+
+func (t tooSoon) Unwrap() error { return ErrKeySetCoolingDown }
 
 func (t tooSoon) RetryAfter() time.Duration { return t.interval - t.since }
 
@@ -353,6 +400,7 @@ func (j *JWKS) refresh(ctx context.Context, kid string, asked trigger) (*KeySetR
 		return fetch, unreachable{err: err, interval: j.minRefresh()}
 	}
 	j.keys, j.skipped, j.fetched = keys, skipped, now
+	j.absent = make(map[string]time.Time)
 	fetch.KeyIDs = slices.Sorted(maps.Keys(keys))
 	return fetch, nil
 }
